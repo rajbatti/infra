@@ -1,0 +1,61 @@
+# PostgreSQL for one EC2 host. Reachable ONLY from the same machine at localhost:5432.
+#
+#   ../make-secrets.sh                  # first time: writes .env
+#   docker compose up -d
+#   docker compose ps                   # should say "healthy"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: postgres
+    restart: unless-stopped
+
+    # Host networking + listen_addresses=localhost = localhost only.
+    network_mode: host
+
+    # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB. Only used the FIRST
+    # time the data volume is created; changing them later does nothing.
+    env_file:
+      - .env
+
+    # Server settings. Small-project size: ~512 MB of RAM (see mem_limit).
+    command:
+      - postgres
+      - -c
+      - listen_addresses=localhost
+      - -c
+      - port=5432
+      - -c
+      - max_connections=30
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=512MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - log_min_duration_statement=1000   # log queries slower than 1 s
+
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+    shm_size: 128m
+    mem_limit: 512m
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pg-data:

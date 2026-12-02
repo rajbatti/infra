@@ -1,0 +1,4 @@
+# Real secrets live on the server only. Commit secrets.example.json instead.
+secrets.json
+.env
+redis/users.acl

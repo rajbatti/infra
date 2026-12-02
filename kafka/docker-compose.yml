@@ -1,0 +1,45 @@
+# Single-node Kafka (KRaft mode, no ZooKeeper) for one EC2 host.
+# Reachable ONLY from the same machine at localhost:9092.
+#
+#   docker compose up -d        # start
+#   docker compose ps           # status (should say "healthy")
+#   docker compose logs -f      # logs
+#   docker compose down         # stop (data is kept in the kafka-data volume)
+
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: kafka
+    restart: unless-stopped
+
+    # Host networking: Kafka listens directly on the EC2 host's 127.0.0.1.
+    # Apps on the host (or containers that also use network_mode: host)
+    # connect with localhost:9092. Nothing outside the machine can reach it.
+    network_mode: host
+
+    env_file:
+      - kafka.env
+
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+    # Hard memory cap: 512 MB heap (kafka.env) + ~500 MB for JVM metaspace,
+    # threads and network buffers. Small-project size for a 4 GB instance.
+    mem_limit: 1g
+
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    # Stop Docker's own log files for this container from filling the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  kafka-data:
