@@ -1,22 +1,45 @@
 # PostgreSQL for one EC2 host. Reachable ONLY from the same machine at localhost:5432.
 #
-#   ../make-secrets.sh                  # first time: writes .env
-#   docker compose up -d
-#   docker compose ps                   # should say "healthy"
+#   docker compose up -d      # fetches the login from AWS, then starts Postgres
+#   docker compose ps         # postgres should say "healthy"
+#
+# The user/password/database come from the AWS Secrets Manager secret
+# "infra/secrets" (ap-south-1). The instance needs the IAM role from README Step 6.
 
 services:
+  # Runs once on every "docker compose up": reads the secret, writes
+  # user / password / db into the pg-secrets volume, exits.
+  secrets:
+    image: python:3.12-alpine   # stock image; fetch.py uses only the standard library
+    command: ["python", "-I", "/fetch.py"]
+    network_mode: host          # reach the EC2 metadata service for IAM role credentials
+    restart: "no"
+    environment:
+      SERVICE: postgres
+      SECRET_NAME: infra/secrets
+      AWS_REGION: ap-south-1
+      OWNER_UID: "70"           # the "postgres" user inside the postgres alpine image
+    volumes:
+      - ../secrets-fetcher/fetch.py:/fetch.py:ro
+      - pg-secrets:/secrets
+
   postgres:
     image: postgres:17-alpine
     container_name: postgres
     restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
 
     # Host networking + listen_addresses=localhost = localhost only.
     network_mode: host
 
-    # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB. Only used the FIRST
-    # time the data volume is created; changing them later does nothing.
-    env_file:
-      - .env
+    # Read from the files the "secrets" service wrote. Postgres uses them only
+    # the FIRST time the data volume is created (see README to change later).
+    environment:
+      POSTGRES_USER_FILE: /secrets/user
+      POSTGRES_PASSWORD_FILE: /secrets/password
+      POSTGRES_DB_FILE: /secrets/db
 
     # Server settings. Small-project size: ~512 MB of RAM (see mem_limit).
     command:
@@ -40,12 +63,14 @@ services:
 
     volumes:
       - pg-data:/var/lib/postgresql/data
+      - pg-secrets:/secrets:ro
+      - pg-socket:/var/run/postgresql      # shared with password-sync below
 
     shm_size: 128m
     mem_limit: 512m
 
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h localhost -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      test: ["CMD-SHELL", "pg_isready -h localhost -U \"$$(cat /secrets/user)\" -d \"$$(cat /secrets/db)\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -57,5 +82,36 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Runs once on every "docker compose up", after Postgres is healthy: sets
+  # the user's password to the one in the secret. Postgres itself reads the
+  # password only when the database is first created, so this is what makes
+  # a password change in the secret take effect. It connects over the shared
+  # local socket, so it never needs the old password.
+  password-sync:
+    image: postgres:17-alpine
+    network_mode: none
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - pg-secrets:/secrets:ro
+      - pg-socket:/var/run/postgresql
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        U="$$(cat /secrets/user)"; D="$$(cat /secrets/db)"; P="$$(cat /secrets/password)"
+        printf '%s\n' "ALTER USER \"$$U\" PASSWORD '$$P';" |
+          psql -q -v ON_ERROR_STOP=1 -h /var/run/postgresql -U "$$U" -d "$$D"
+        echo "Postgres password for $$U matches the secret"
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+
 volumes:
   pg-data:
+  pg-secrets:
+  pg-socket:

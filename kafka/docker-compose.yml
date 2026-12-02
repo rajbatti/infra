@@ -1,8 +1,8 @@
 # Single-node Kafka (KRaft mode, no ZooKeeper) for one EC2 host.
 # Reachable ONLY from the same machine at localhost:9092.
 #
-#   docker compose up -d        # start
-#   docker compose ps           # status (should say "healthy")
+#   docker compose up -d        # start Kafka, then create the topics in TOPICS below
+#   docker compose ps           # status (kafka should say "healthy")
 #   docker compose logs -f      # logs
 #   docker compose down         # stop (data is kept in the kafka-data volume)
 
@@ -40,6 +40,39 @@ services:
       options:
         max-size: "20m"
         max-file: "3"
+
+  # Runs once on every "docker compose up", after Kafka is healthy: creates
+  # each topic in TOPICS if it doesn't exist yet, prints the topic list, exits.
+  kafka-init:
+    image: apache/kafka:4.0.0
+    network_mode: host
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      # Space-separated list of  name:partitions:retention-hours
+      # Add a topic here, then run: docker compose up -d
+      TOPICS: "ws-events:10:168"
+      KAFKA_HEAP_OPTS: "-Xmx128m"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for spec in $$TOPICS; do
+          set -- $$(echo "$$spec" | tr ':' ' ')
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic "$$1" \
+            --partitions "$${2:-10}" --replication-factor 1 \
+            --config retention.ms=$$(( $${3:-168} * 3600000 ))
+        done
+        echo "Topics:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
 
 volumes:
   kafka-data:

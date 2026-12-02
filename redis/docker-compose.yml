@@ -1,29 +1,44 @@
 # Redis for one EC2 host. Reachable ONLY from the same machine at localhost:6379.
 #
-#   ../make-secrets.sh                  # first time: writes .env and users.acl
-#   docker compose up -d
-#   docker compose ps                   # should say "healthy"
+#   docker compose up -d      # fetches the login from AWS, then starts Redis
+#   docker compose ps         # redis should say "healthy"
+#
+# The username/password come from the AWS Secrets Manager secret
+# "infra/secrets" (ap-south-1). The instance needs the IAM role from README Step 6.
 
 services:
+  # Runs once on every "docker compose up": reads the secret, writes
+  # username / password / users.acl into the redis-secrets volume, exits.
+  secrets:
+    image: python:3.12-alpine   # stock image; fetch.py uses only the standard library
+    command: ["python", "-I", "/fetch.py"]
+    network_mode: host          # reach the EC2 metadata service for IAM role credentials
+    restart: "no"
+    environment:
+      SERVICE: redis
+      SECRET_NAME: infra/secrets
+      AWS_REGION: ap-south-1
+      OWNER_UID: "999"          # the "redis" user inside the redis image
+    volumes:
+      - ../secrets-fetcher/fetch.py:/fetch.py:ro
+      - redis-secrets:/secrets
+
   redis:
     image: redis:7.4-alpine
     container_name: redis
     restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
 
     # Host networking + "bind 127.0.0.1" in redis.conf = localhost only.
     network_mode: host
 
-    # Users and passwords come from users.acl (made by ../make-secrets.sh).
     command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
-
-    # Lets redis-cli inside the container (health check, ./cli.sh) log in.
-    environment:
-      REDIS_USERNAME: ${REDIS_USERNAME:?Run ../make-secrets.sh first}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?Run ../make-secrets.sh first}
 
     volumes:
       - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
-      - ./users.acl:/usr/local/etc/redis/users.acl:ro
+      - redis-secrets:/secrets:ro
       - redis-data:/data
 
     # 2x "maxmemory" in redis.conf (128mb): saving to disk forks the process,
@@ -31,7 +46,7 @@ services:
     mem_limit: 256m
 
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 --user \"$$REDIS_USERNAME\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /secrets/password)\" redis-cli -h 127.0.0.1 --user \"$$(cat /secrets/username)\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -45,3 +60,4 @@ services:
 
 volumes:
   redis-data:
+  redis-secrets:

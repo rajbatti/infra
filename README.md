@@ -1,43 +1,58 @@
 # infra
 
-Kafka, Redis and PostgreSQL in Docker on **one EC2 instance**. Each one
-listens only on the instance's localhost, so programs on the same machine can
-connect but nothing on the internet can.
+Kafka, Redis and PostgreSQL in Docker on **one EC2 instance** in
+**ap-south-1 (Mumbai)**. Each one listens only on the instance's localhost,
+so programs on the same machine can connect but nothing on the internet can.
 
-| Service    | Address from apps on the instance | Folder      |
-|------------|-----------------------------------|-------------|
-| Kafka      | `localhost:9092`                  | `kafka/`    |
-| Redis      | `localhost:6379` (username/password) | `redis/`    |
-| PostgreSQL | `localhost:5432` (username/password) | `postgres/` |
+| Service    | Address from apps on the instance       | Folder      |
+|------------|-----------------------------------------|-------------|
+| Kafka      | `localhost:9092`                        | `kafka/`    |
+| Redis      | `localhost:6379` (username + password)  | `redis/`    |
+| PostgreSQL | `localhost:5432` (username + password)  | `postgres/` |
 
-All usernames and passwords live in **one AWS Secrets Manager secret named
-`infra/secrets`**. The repo holds just a sample of its contents,
-`secrets.example.json`.
+Everything runs through `docker compose`; there are no shell scripts to run.
+The Redis and Postgres usernames and passwords live in **one AWS Secrets
+Manager secret named `infra/secrets`**. Docker fetches them each time a
+service starts.
 
 ```
 infra/
 ├── kafka/
-│   ├── docker-compose.yml   # container, 1 GB memory limit, health check, log rotation
-│   ├── kafka.env            # every Kafka setting in one file
-│   └── create-topic.sh      # ./create-topic.sh ws-events 10
+│   ├── docker-compose.yml   # kafka (1 GB limit) + kafka-init (creates topics)
+│   └── kafka.env            # every Kafka setting in one file
 ├── redis/
-│   ├── docker-compose.yml   # container, 256 MB memory limit, health check, log rotation
-│   ├── redis.conf           # memory, persistence, bind to 127.0.0.1
-│   └── cli.sh               # redis-cli, already logged in
+│   ├── docker-compose.yml   # secrets (fetch login) + redis (256 MB limit)
+│   └── redis.conf           # memory, persistence, bind to 127.0.0.1
 ├── postgres/
-│   ├── docker-compose.yml   # container, settings, 512 MB memory limit, health check
-│   └── psql.sh              # psql, already logged in
+│   └── docker-compose.yml   # secrets (fetch login) + postgres (512 MB limit) + password-sync
+├── secrets-fetcher/
+│   └── fetch.py             # run by the "secrets" containers: reads infra/secrets from AWS
 ├── aws/
-│   └── ec2-read-secret-policy.json  # IAM policy: EC2 may read infra/secrets only
-├── secrets.example.json     # SAMPLE of the secret's JSON (committed)
-├── make-secrets.sh          # secret -> redis/.env, redis/users.acl, postgres/.env
-├── .gitignore               # keeps real secrets and generated files out of git
+│   └── ec2-read-secret-policy.json  # IAM policy: the instance may read infra/secrets only
+├── secrets.example.json     # SAMPLE of the secret's JSON (no real passwords)
+├── .gitignore
 └── README.md
 ```
 
-Not in git (created on the server by `make-secrets.sh`): `redis/.env`,
-`redis/users.acl`, `postgres/.env`, and `secrets.json` if you use the local-file
-option.
+### How the startup works
+
+`docker compose up -d` starts each service's containers in order. The ones
+marked "runs once" do their job and exit:
+
+```
+redis/     secrets (runs once) ──► redis
+           reads infra/secrets from AWS, writes the login into a private volume
+
+postgres/  secrets (runs once) ──► postgres ──► password-sync (runs once)
+                                              sets the user's password to
+                                              the one in the secret
+
+kafka/     kafka ──► kafka-init (runs once)
+                     creates the topics listed in TOPICS
+```
+
+No passwords are stored in files on the instance's disk or in git. They
+stay in AWS and inside private Docker volumes.
 
 ---
 
@@ -45,12 +60,13 @@ option.
 
 ### Step 1: Launch the instance
 
-In the AWS console go to **EC2 → Launch instance** and choose:
+In the AWS console, switch the region (top right) to **Asia Pacific (Mumbai)
+ap-south-1**, then go to **EC2 → Launch instance**:
 
 | Setting        | Value                                                      |
 |----------------|------------------------------------------------------------|
 | AMI            | **Amazon Linux 2023** (64-bit x86 or Arm)                  |
-| Instance type  | **t3.medium** (2 vCPU, 4 GB). All three fit; see Sizing |
+| Instance type  | **t3.medium** (2 vCPU, 4 GB). All three fit; see Sizing   |
 | Key pair       | create or choose one, and keep the `.pem` file             |
 | Storage        | **30 GB gp3** (all data is stored here)                    |
 | Security group | inbound **SSH (22) from My IP** only. Do **not** add 9092, 6379 or 5432 |
@@ -102,7 +118,6 @@ sudo sysctl --system
 ```bash
 curl -fsSL https://get.docker.com | sudo sh   # installs Docker + Compose plugin
 sudo usermod -aG docker ubuntu
-sudo snap install aws-cli --classic           # AWS CLI (Amazon Linux already has it)
 # then run the same 2 GB swap file commands shown above for Amazon Linux
 echo 'vm.overcommit_memory = 1' | sudo tee /etc/sysctl.d/99-redis.conf
 sudo sysctl --system
@@ -131,10 +146,14 @@ Or on the instance with `git`:
 git clone <your-repo-url> ~/infra
 ```
 
-### Step 5: Store the usernames and passwords in AWS Secrets Manager (first time only)
+---
 
-The secret is one JSON value named **`infra/secrets`**, in the same region as
-the instance: **`ap-south-1` (Mumbai)**. Its contents have the same shape as `secrets.example.json`:
+## Part B: Usernames and passwords (AWS Secrets Manager, once)
+
+### Step 5: Create the secret `infra/secrets`
+
+The secret is one JSON value. It has the same shape as
+[secrets.example.json](secrets.example.json):
 
 ```json
 {
@@ -150,39 +169,36 @@ the instance: **`ap-south-1` (Mumbai)**. Its contents have the same shape as `se
 }
 ```
 
-Rules (`make-secrets.sh` stops with a clear message if one is broken):
+Rules (the `secrets` container stops with a clear message if one is broken):
 
 - **usernames / database**: lowercase letters, digits and `_`, starting with a letter or `_`.
 - **passwords**: 16 to 128 characters, only `A-Z a-z 0-9 . _ ~ -` (so they
   work in connection URLs without escaping). `openssl rand -hex 24` makes a good one.
 
-Cost: about **$0.40 per month** for the one secret.
-
-#### 5a. Create the secret
-
-**In the AWS console:**
+**In the AWS console** (region **ap-south-1**):
 
 1. Open **Secrets Manager → Store a new secret**.
 2. Secret type: **Other type of secret**. Click the **Plaintext** tab.
 3. Paste the JSON above with your names and two real passwords
-   (run `openssl rand -hex 24` twice to make them).
+   (run `openssl rand -hex 24` twice on your laptop to make them).
 4. Encryption key: leave `aws/secretsmanager`. Click **Next**.
 5. Secret name: **`infra/secrets`**. Click **Next**, leave rotation off,
    **Next**, then **Store**.
 
-**Or with the AWS CLI on your laptop** (in the `infra` folder). The script
-fills in random passwords for you, then you upload and delete the local copies:
+**Or with the AWS CLI on your laptop.** This makes random passwords for you:
 
 ```bash
-cp secrets.example.json secrets.json
-nano secrets.json                     # change the names if you like; leave CHANGE_ME
-./make-secrets.sh                     # replaces CHANGE_ME with random passwords
-aws secretsmanager create-secret --region ap-south-1 \
-  --name infra/secrets --secret-string file://secrets.json
-rm secrets.json redis/.env redis/users.acl postgres/.env
+RP=$(openssl rand -hex 24); PP=$(openssl rand -hex 24)
+aws secretsmanager create-secret --region ap-south-1 --name infra/secrets \
+  --secret-string "{\"redis\":{\"username\":\"app_redis\",\"password\":\"$RP\"},\"postgres\":{\"username\":\"app_pg\",\"password\":\"$PP\",\"database\":\"app\"}}"
 ```
 
-#### 5b. Let the instance read the secret (IAM role)
+**To see the passwords later**, open the secret in the console and click
+**Retrieve secret value**.
+
+Cost: about **$0.40 per month** for the one secret.
+
+### Step 6: Let the instance read the secret (IAM role)
 
 1. **IAM → Policies → Create policy → JSON**. Paste
    [aws/ec2-read-secret-policy.json](aws/ec2-read-secret-policy.json), replacing
@@ -196,66 +212,16 @@ rm secrets.json redis/.env redis/users.acl postgres/.env
 The instance can now read `infra/secrets` and nothing else. No AWS keys are
 stored on the server.
 
-#### 5c. Fetch the secret on the instance
-
-```bash
-cd ~/infra
-./make-secrets.sh --aws
-```
-
-Output:
-
-```
-Reading secret "infra/secrets" from AWS Secrets Manager (ap-south-1)
-Wrote redis/.env
-Wrote redis/users.acl
-Wrote postgres/.env
-```
-
-The region is detected from the instance. Run
-`./make-secrets.sh --aws <other-name>` for a secret with a different name.
-
-What the script writes:
-
-| File               | Used by    | Contains |
-|--------------------|------------|----------|
-| `redis/.env`       | Redis container | `REDIS_USERNAME`, `REDIS_PASSWORD` |
-| `redis/users.acl`  | Redis server    | the Redis user, with the password stored only as a SHA-256 hash. The nameless `default` user is switched off |
-| `postgres/.env`    | Postgres container | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` |
-
-**To see the passwords later**, open the secret in the console and click
-**Retrieve secret value**, or run on the instance:
-
-```bash
-aws secretsmanager get-secret-value --secret-id infra/secrets \
-  --query SecretString --output text --region ap-south-1
-```
-
-#### Without AWS Secrets Manager (local file)
-
-Skip 5a to 5c and keep the values in a file on the server instead:
-
-```bash
-cd ~/infra
-cp secrets.example.json secrets.json
-nano secrets.json        # leave CHANGE_ME to get random passwords
-./make-secrets.sh        # no --aws: reads secrets.json
-```
-
-`secrets.json` is readable only by you and is in `.gitignore`. Back it up
-yourself: if the instance is lost, so are the passwords.
-
-Changing them later is covered in **Change a username or password** below.
-
 ---
 
-## Part B: Kafka
+## Part C: Start the three services
 
-### Step 6: Set a unique cluster ID (first time only)
+### Step 7: Kafka
+
+First time only: give the cluster a unique ID.
 
 ```bash
 cd ~/infra/kafka
-chmod +x create-topic.sh
 docker run --rm apache/kafka:4.0.0 /opt/kafka/bin/kafka-storage.sh random-uuid
 ```
 
@@ -268,23 +234,50 @@ nano kafka.env        # set CLUSTER_ID=<the value printed above>
 Do not change `CLUSTER_ID` after Kafka has started once, because the stored
 data is tied to it.
 
-### Step 7: Start Kafka
+Topics are listed in `kafka/docker-compose.yml` under `kafka-init`, as
+`name:partitions:retention-hours` separated by spaces:
+
+```yaml
+      TOPICS: "ws-events:10:168"        # e.g. "ws-events:10:168 audit:3:24"
+```
+
+Start:
 
 ```bash
 docker compose up -d
-docker compose ps        # wait ~30 s until STATUS shows (healthy)
+docker compose ps                 # wait ~30 s until kafka shows (healthy)
+docker compose logs kafka-init    # shows the created topics
 ```
 
-If it doesn't become healthy: `docker compose logs -f kafka`.
-
-### Step 8: Create your topic
+### Step 8: Redis
 
 ```bash
-./create-topic.sh ws-events 10          # topic "ws-events", 10 partitions, 7-day retention
-./create-topic.sh ws-events 10 24       # same, but keep messages 24 hours
+cd ~/infra/redis
+docker compose up -d
+docker compose ps                 # wait until redis shows (healthy)
+docker compose logs secrets       # "Loaded redis login for user 'app_redis' ..."
 ```
 
-### Step 9: Test Kafka
+### Step 9: PostgreSQL
+
+```bash
+cd ~/infra/postgres
+docker compose up -d
+docker compose ps                 # wait until postgres shows (healthy)
+docker compose logs secrets password-sync
+```
+
+On this first start Postgres creates the user, password and database from
+the secret.
+
+After a reboot, all three start on their own: Docker is enabled at boot
+and every container has `restart: unless-stopped`.
+
+---
+
+## Part D: Test
+
+### Step 10: Kafka
 
 Open two SSH sessions to the instance.
 
@@ -305,27 +298,21 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh \
 
 `hello kafka` appears in session 1. Press `Ctrl+C` in both to stop.
 
----
+### Step 11: Redis
 
-## Part C: Redis
-
-### Step 10: Start Redis
+Open `redis-cli`, logged in as the user from the secret:
 
 ```bash
-cd ~/infra/redis
-docker compose up -d
-docker compose ps             # wait until STATUS shows (healthy)
+docker exec -it redis sh -c 'REDISCLI_AUTH="$(cat /secrets/password)" redis-cli -h 127.0.0.1 --user "$(cat /secrets/username)" --no-auth-warning'
 ```
 
-### Step 11: Test Redis
+At the `127.0.0.1:6379>` prompt:
 
-`./cli.sh` runs `redis-cli` logged in as your user from the secret:
-
-```bash
-./cli.sh ping                 # PONG
-./cli.sh set hello world      # OK
-./cli.sh get hello            # "world"
-./cli.sh                      # interactive shell (type "exit" to leave)
+```
+ping                 → PONG
+set hello world      → OK
+get hello            → "world"
+exit
 ```
 
 Check that logging in **without** a username is refused:
@@ -334,32 +321,12 @@ Check that logging in **without** a username is refused:
 docker exec redis redis-cli -h 127.0.0.1 ping      # NOAUTH Authentication required
 ```
 
-Redis settings live in `redis/redis.conf`: 128 MB memory cap, data saved to
-disk every second, localhost only. With `maxmemory-policy noeviction`, writes
-fail with an error when Redis is full instead of keys being silently
-deleted. If you only use Redis as a cache, change it to `allkeys-lru`.
+### Step 12: PostgreSQL
 
----
-
-## Part D: PostgreSQL
-
-### Step 12: Start PostgreSQL
+Open `psql`, logged in as the user and database from the secret:
 
 ```bash
-cd ~/infra/postgres
-docker compose up -d
-docker compose ps             # wait until STATUS shows (healthy)
-```
-
-On this first start Postgres creates the user, password and database from
-the secret (Step 5).
-
-### Step 13: Test PostgreSQL
-
-`./psql.sh` runs `psql` logged in as your user and database from the secret:
-
-```bash
-./psql.sh
+docker exec -it postgres sh -c 'psql -U "$(cat /secrets/user)" -d "$(cat /secrets/db)"'
 ```
 
 At the `app=#` prompt:
@@ -371,11 +338,7 @@ SELECT * FROM test;
 \q
 ```
 
----
-
-## Part E: Check everything and connect your apps
-
-### Step 14: Confirm all three are healthy and private
+### Step 13: Confirm all three are healthy and private
 
 On the instance:
 
@@ -392,44 +355,62 @@ nc -vz -w 3 <EC2_PUBLIC_IP> 6379
 nc -vz -w 3 <EC2_PUBLIC_IP> 5432
 ```
 
-### Step 15: Connection settings for your apps
+---
 
-Programs **running on the same EC2 instance** use the names and passwords
-from the secret (shown here with the sample names):
+## Part E: Connect your applications
+
+### Step 14: Connection settings
+
+Programs **running on the same EC2 instance** connect to `localhost`, using
+the names and passwords from the secret (shown here with the sample names):
 
 ```
-Kafka     bootstrap.servers = localhost:9092
+Kafka     bootstrap.servers = localhost:9092                      (no password)
 Redis     redis://app_redis:<redis password>@localhost:6379/0
 Postgres  postgresql://app_pg:<postgres password>@localhost:5432/app
 ```
 
+Redis needs **both** the username and the password; the nameless default
+login is switched off.
+
 Python example (`pip install confluent-kafka redis psycopg[binary]`):
 
 ```python
-from confluent_kafka import Producer
+from confluent_kafka import Producer, Consumer
 import redis, psycopg
 
-Producer({"bootstrap.servers": "localhost:9092"}).produce("ws-events", b"hello")
-r = redis.Redis(host="localhost", port=6379, username="app_redis", password="<redis password>")
-r.set("k", "v")
+# Kafka
+p = Producer({"bootstrap.servers": "localhost:9092"})
+p.produce("ws-events", b"hello"); p.flush()
+c = Consumer({"bootstrap.servers": "localhost:9092",
+              "group.id": "my-app", "auto.offset.reset": "earliest"})
+c.subscribe(["ws-events"])
+
+# Redis
+r = redis.Redis(host="localhost", port=6379,
+                username="app_redis", password="<redis password>")
+r.set("key", "value")
+
+# Postgres
 with psycopg.connect("postgresql://app_pg:<postgres password>@localhost:5432/app") as conn:
     print(conn.execute("SELECT 1").fetchone())
 ```
 
 If the app **runs in its own Docker container** on the same instance, add
-`network_mode: host` to that service in its `docker-compose.yml`. Without
-it, `localhost` inside the container means the container itself, not the EC2
-host:
+**`network_mode: host`** to that service. Without it, `localhost` inside the
+container means the container itself, not the EC2 host, and connections are
+refused:
 
 ```yaml
 services:
   consumer:
     build: .
-    network_mode: host
-    env_file: .env      # KAFKA_BOOTSTRAP=localhost:9092, REDIS_URL=..., DATABASE_URL=...
+    network_mode: host        # required to reach localhost:9092 / 6379 / 5432
+    environment:
+      KAFKA_BOOTSTRAP: localhost:9092
 ```
 
-### Step 16 (optional): Use them from your laptop
+### Step 15 (optional): Use them from your laptop
 
 Use an SSH tunnel. The ports stay closed in the security group:
 
@@ -442,7 +423,7 @@ ssh -i my-key.pem -N \
 ```
 
 While that runs, tools on your laptop (DBeaver, RedisInsight, etc.) can
-connect to `localhost` on those ports.
+connect to `localhost` on those ports with the same settings.
 
 ---
 
@@ -454,13 +435,12 @@ Run each set inside that service's folder (`~/infra/kafka`, `~/infra/redis`, `~/
 
 | Task                         | Command |
 |------------------------------|---------|
-| Status / health              | `docker compose ps` |
+| Status / health              | `docker compose ps -a` (`-a` also shows the run-once containers) |
 | Live logs                    | `docker compose logs -f` |
 | Stop (data kept)             | `docker compose down` |
 | Start                        | `docker compose up -d` |
-| Restart                      | `docker compose restart` |
-| Apply config changes         | `docker compose up -d --force-recreate` |
-| Memory / CPU of all three    | `docker stats` |
+| Apply config or secret changes | `docker compose up -d --force-recreate` |
+| Memory / CPU of all containers | `docker stats` |
 | Disk used by data volumes    | `docker system df -v` |
 | **Wipe all data** (careful)  | `docker compose down -v` |
 
@@ -468,71 +448,59 @@ Run each set inside that service's folder (`~/infra/kafka`, `~/infra/redis`, `~/
 
 | Task                         | Command |
 |------------------------------|---------|
+| Add a topic                  | add it to `TOPICS` in kafka/docker-compose.yml, then `docker compose up -d` |
 | List topics                  | `docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list` |
 | Describe a topic             | `docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic ws-events` |
 | Add partitions (can't reduce)| `docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic ws-events --partitions 20` |
 | Consumer group lag           | `docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups` |
-| Delete a topic               | `docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic ws-events` |
+| Delete a topic               | remove it from `TOPICS`, then `docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic ws-events` |
 
-**Redis**
+Changing a topic's numbers in `TOPICS` does not change an existing topic.
+`kafka-init` only creates topics that don't exist yet. Use the commands above
+for existing topics.
 
-| Task                         | Command |
+**Redis.** Open `redis-cli` with the Step 11 command, then type:
+
+| Task                         | In `redis-cli` |
 |------------------------------|---------|
-| Open a shell                 | `./cli.sh` |
-| Memory use                   | `./cli.sh info memory \| grep human` |
-| Number of keys               | `./cli.sh dbsize` |
-| List users                   | `./cli.sh acl list` |
-| Back up (snapshot to host)   | `./cli.sh save && docker cp redis:/data/dump.rdb ./redis-$(date +%F).rdb` |
+| Memory use                   | `info memory` |
+| Number of keys               | `dbsize` |
+| List users                   | `acl list` |
+| Save a snapshot now          | `save`, then on the instance: `docker cp redis:/data/dump.rdb ./redis-$(date +%F).rdb` |
 
 **PostgreSQL**
 
 | Task                         | Command |
 |------------------------------|---------|
-| Open psql                    | `./psql.sh` |
+| Open psql                    | the Step 12 command |
 | List databases / tables      | `\l` and `\dt` inside psql |
-| Back up                      | `docker exec postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > db-$(date +%F).dump` |
-| Restore                      | `docker exec -i postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean' < db-2026-12-03.dump` |
-| Active connections           | `./psql.sh -c "SELECT count(*) FROM pg_stat_activity;"` |
-
-**After a reboot** all three start on their own: Docker is enabled at boot
-and every container has `restart: unless-stopped`. Check with
-`docker ps`.
+| Active connections           | `SELECT count(*) FROM pg_stat_activity;` inside psql |
+| Back up                      | `docker exec postgres sh -c 'pg_dump -U "$(cat /secrets/user)" -d "$(cat /secrets/db)" -Fc' > db-$(date +%F).dump` |
+| Restore                      | `docker exec -i postgres sh -c 'pg_restore -U "$(cat /secrets/user)" -d "$(cat /secrets/db)" --clean' < db-2026-12-03.dump` |
 
 Copy backups off the instance (e.g. `aws s3 cp db-2026-12-03.dump s3://<bucket>/`).
 A backup that exists only on the same EBS volume is lost with it.
 
 ### Change a username or password
 
-First update the values at the source:
+1. Edit the secret: console → Secrets Manager → `infra/secrets` →
+   **Retrieve secret value → Edit**, then **Save**.
+2. On the instance:
 
-- **AWS secret**: console → Secrets Manager → `infra/secrets` →
-  **Retrieve secret value → Edit**, save. Then on the instance:
-  `cd ~/infra && ./make-secrets.sh --aws`.
-- **Local file**: edit `secrets.json`, then run `./make-secrets.sh`.
+   ```bash
+   cd ~/infra/redis    && docker compose up -d --force-recreate
+   cd ~/infra/postgres && docker compose up -d --force-recreate
+   ```
 
-Then:
+   The `secrets` containers fetch the new values. Redis loads the new user.
+   `password-sync` sets the new Postgres password inside the database.
+3. Update the apps that connect with the old values.
 
-**Redis** (username or password): recreate Redis so it loads the new user file.
-
-```bash
-cd ~/infra/redis && docker compose up -d --force-recreate
-```
-
-**Postgres password**: Postgres reads `.env` only when the database is first
-created, so also change the password inside the database:
-
-```bash
-cd ~/infra/postgres
-docker compose up -d --force-recreate      # container picks up the new .env
-./psql.sh -c "ALTER USER \"$(grep ^POSTGRES_USER= .env | cut -d= -f2)\" PASSWORD '$(grep ^POSTGRES_PASSWORD= .env | cut -d= -f2)';"
-```
-
-**Postgres username or database name**: easiest before you have real data.
-Wipe and start again with `docker compose down -v && docker compose up -d`
+**Postgres username or database name** changes are the exception: Postgres
+creates them only on the very first start. Before you have real data, wipe
+and start again with `docker compose down -v && docker compose up -d`
 (**deletes all data**). With real data, create the new user and database in
 `psql` instead.
-
-Then update the apps that connect with the old values.
 
 ---
 
@@ -545,7 +513,7 @@ Everything is sized for a **small project on one t3.medium (4 GB RAM)**:
 | Kafka              | 1 GB       | 512 MB heap, 2 network + 2 I/O threads, 16 MB log-cleaner buffer |
 | Redis              | 256 MB     | `maxmemory 128mb` |
 | PostgreSQL         | 512 MB     | `shared_buffers=128MB`, `max_connections=30` |
-| **Services total** | **~1.8 GB** | |
+| **Services total** | **~1.8 GB** | the run-once containers exit after a few seconds |
 | OS + Docker        | ~0.5 GB    | |
 | Your consumer app + file cache | ~1.7 GB | |
 
@@ -574,25 +542,29 @@ After changing, run `docker compose up -d --force-recreate` in that folder.
 comes first. One 10-partition topic uses at most about 2.5 GB, so 30 GB is
 plenty for a few topics plus Redis and Postgres data.
 
+---
+
 ## Troubleshooting
+
+When `docker compose up` fails, first read the log of the container it names:
+`docker compose logs secrets`, `docker compose logs kafka-init` or
+`docker compose logs password-sync`.
 
 | Symptom | Fix |
 |---------|-----|
 | `permission denied ... docker.sock` | You skipped logging out after `usermod`. SSH out and back in. |
 | `docker: 'compose' is not a docker command` | Redo the Compose plugin step in Step 3. |
-| `Run ../make-secrets.sh first` | You skipped Step 5. Run `~/infra/make-secrets.sh --aws`. |
-| `env file .../postgres/.env not found` | You skipped Step 5. Run `~/infra/make-secrets.sh --aws`. |
-| `... must be ...` / `... is still CHANGE_ME` | A name or password in the secret breaks the rules in Step 5. Fix the secret and run again. |
-| `AccessDeniedException` from `make-secrets.sh --aws` | The instance has no IAM role, or the policy's region/account/name is wrong. Redo Step 5b. |
-| `ResourceNotFoundException` | No secret named `infra/secrets` in that region. Check the name and that it's in the instance's region. |
-| `Unable to locate credentials` | No IAM role attached to the instance (Step 5b, part 3). |
-| Redis exits, log says `users.acl ... Is a directory` | Redis started before Step 5. In `redis/`: `docker compose down`, `rm -rf users.acl`, run `../make-secrets.sh`, then `docker compose up -d`. |
+| `service "secrets" didn't complete successfully` | Read `docker compose logs secrets`; the message says which of the rows below applies. |
+| `could not get AWS credentials from the instance's IAM role` | No IAM role attached to the instance. Redo Step 6, part 3. |
+| `refused the request (400): ... AccessDeniedException` | The role's policy doesn't allow `infra/secrets`. Check `<ACCOUNT_ID>` and the name in the policy (Step 6). |
+| `refused the request (400): ... ResourceNotFoundException` | No secret named `infra/secrets` in ap-south-1. Check the name and region (Step 5). |
+| `... must be ...` / `... is still CHANGE_ME` / `has no "redis" section` | The secret's JSON breaks the rules in Step 5. Edit the secret and run `docker compose up -d` again. |
 | A container keeps restarting, `docker inspect <name> \| grep OOMKilled` shows `true`, or Kafka logs `OutOfMemoryError` | It hit its memory cap. Raise that service's numbers (see Sizing), moving to t3.large if needed. |
 | Kafka `AccessDeniedException /var/lib/kafka/data` | In `kafka/`: `docker compose down -v` (deletes data), then `docker compose up -d`. |
 | Kafka `Invalid cluster.id` | `CLUSTER_ID` changed after the first start. Put the old value back, or wipe with `docker compose down -v`. |
-| Kafka `UNKNOWN_TOPIC_OR_PARTITION` | Auto-create is off. Create the topic with `./create-topic.sh`. |
+| Kafka `UNKNOWN_TOPIC_OR_PARTITION` | Auto-create is off. Add the topic to `TOPICS` and run `docker compose up -d`. |
 | Redis `OOM command not allowed` | Redis hit `maxmemory`. Raise it (and `mem_limit`), or switch to `allkeys-lru` if it's a cache. |
-| Redis `NOAUTH` / `WRONGPASS` | The app must send **both** username and password from the secret. After editing secrets, recreate Redis (see **Change a username or password**). |
-| Postgres `password authentication failed` | The password in the secret was changed after the first start. Follow **Change a username or password**. |
+| Redis `NOAUTH` / `WRONGPASS` | The app must send **both** username and password from the secret. After editing the secret, run `docker compose up -d --force-recreate` in `redis/`. |
+| Postgres `password authentication failed` | The app uses an old password. After editing the secret, run `docker compose up -d --force-recreate` in `postgres/`, then check `docker compose logs password-sync`. |
 | Postgres `too many clients` | Raise `max_connections` in postgres/docker-compose.yml, or use a connection pool in the app. |
-| App gets `Connection refused localhost:...` from a container | Add `network_mode: host` to that app's service (Step 15). |
+| App gets `Connection refused localhost:...` from a container | Add `network_mode: host` to that app's service (Step 14). |

@@ -1,4 +1,5 @@
-# Real secrets live on the server only. Commit secrets.example.json instead.
+# Never commit real passwords. The real values live in AWS Secrets Manager
+# (infra/secrets); secrets.example.json is only a sample of the format.
 secrets.json
 .env
-redis/users.acl
+__pycache__/
